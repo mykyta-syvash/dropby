@@ -1,0 +1,17 @@
+{
+  "display_information": {
+    "name": "Dropby",
+    "description": "Your Slack people in the Mac menu bar.",
+    "background_color": "#111214"
+  },
+  "oauth_config": {
+    "scopes": {
+      "user": ["users:read", "im:read", "im:write", "files:write"]
+    }
+  },
+  "settings": {
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}
