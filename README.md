@@ -105,4 +105,4 @@ Some details:
 
 ## License
 
-[MIT](LICENSE). Dropby is an independent project and isn't affiliated with or endorsed by Slack.
+[MIT](LICENSE). Dropby is an independent project and isn't affiliated with or endorsed by Slack. Inspired by Hoy.
