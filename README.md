@@ -13,6 +13,14 @@
   macOS 26 or later · Apple silicon · Swift 6 · MIT
 </p>
 
+<p align="center">
+  <a href="https://mykytasyvash.art/dropby"><strong>Website and download</strong></a>
+</p>
+
+<p align="center">
+  <img src=".github/demo.gif" width="800" alt="A screenshot is dragged to the faces in the menu bar, dropped under Kai, and arrives in the Slack DM with him">
+</p>
+
 ---
 
 Sending a file to a colleague in Slack usually means switching apps, finding the conversation and going through an upload dialog. Dropby turns that into one gesture: drag the file to the menu bar and let go under the right face.
