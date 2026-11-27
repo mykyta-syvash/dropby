@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Synchronization
 
 // MARK: - Models
 
@@ -10,7 +11,6 @@ struct SlackUser: Decodable, Identifiable, Equatable {
     let is_bot: Bool?
     let is_app_user: Bool?
     let real_name: String?
-    let tz: String?
     let profile: Profile
 
     struct Profile: Decodable, Equatable {
@@ -20,8 +20,6 @@ struct SlackUser: Decodable, Identifiable, Equatable {
         let image_72: String?
         let image_192: String?
         let image_512: String?
-        let status_emoji: String?
-        let status_text: String?
     }
 
     var realName: String { nonEmpty(profile.real_name) ?? nonEmpty(real_name) ?? name ?? id }
@@ -34,7 +32,6 @@ struct SlackUser: Decodable, Identifiable, Equatable {
 struct SlackChannel: Decodable {
     let id: String
     let user: String?
-    let last_read: String?
 }
 
 struct Envelope: Decodable {
@@ -80,9 +77,13 @@ struct SlackError: LocalizedError {
         case "missing_scope":
             return "The Slack app is missing a permission. Create it again from the manifest."
         case "ratelimited":
-            return "Slack asked to slow down. Trying again in a moment."
-        case "upload_failed", "download_failed":
+            return "Slack asked to wait a minute."
+        case "upload_failed":
             return "The file didn't make it. Try again."
+        case "service_unavailable", "internal_error", "fatal_error", "request_timeout":
+            return "Slack is having trouble. Try again soon."
+        case "bad_response":
+            return "Slack sent an odd reply. Try again."
         default:
             return "Slack said “\(code)”."
         }
@@ -96,16 +97,28 @@ struct SlackError: LocalizedError {
 // MARK: - Client
 
 /// A thin Slack Web API client that acts as you, with your user token.
-final class Slack: @unchecked Sendable {
+final class Slack: Sendable {
     let token: String
     private let session: URLSession
+    /// Set at sign out. An invalidated URLSession throws when asked for a new task, so every
+    /// request checks this under the same lock that invalidates.
+    private let ended = Mutex(false)
 
     init(token: String) {
         self.token = token
         // Ephemeral: nothing from Slack (responses, cookies) is written to disk.
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
-        session = URLSession(configuration: config)
+        session = URLSession(configuration: config, delegate: SlackOnly(), delegateQueue: nil)
+    }
+
+    /// Cancels whatever is still on its way and retires this client for good.
+    func invalidate() {
+        ended.withLock { ended in
+            guard !ended else { return }
+            ended = true
+            session.invalidateAndCancel()
+        }
     }
 
     func call<T: Decodable>(_ method: String, _ params: [String: String] = [:], as type: T.Type = T.self) async throws -> T {
@@ -115,37 +128,83 @@ final class Slack: @unchecked Sendable {
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(Self.form(params).utf8)
 
-        for attempt in 0..<2 {
-            let (data, response) = try await session.data(for: request)
-            if let http = response as? HTTPURLResponse, http.statusCode == 429, attempt == 0 {
-                let wait = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 3
-                try await Task.sleep(nanoseconds: UInt64(min(wait, 30) * 1_000_000_000))
-                continue
-            }
-            let envelope = try JSONDecoder().decode(Envelope.self, from: data)
-            guard envelope.ok else { throw SlackError(code: envelope.error ?? "unknown_error") }
-            return try JSONDecoder().decode(T.self, from: data)
+        var (data, response) = try await perform(request)
+        if response.statusCode == 429 {
+            // Slack says how long to wait. Wait once, then say so rather than keep trying.
+            try await Task.sleep(for: .seconds(Self.retryAfter(response)))
+            (data, response) = try await perform(request)
+            if response.statusCode == 429 { throw SlackError(code: "ratelimited") }
         }
-        throw SlackError(code: "ratelimited")
+        return try Self.decode(data, response)
     }
 
-    /// Slack's current upload flow: ask for an upload URL per file, send the bytes,
-    /// then complete them together so they land in one message.
-    func upload(_ files: [(name: String, data: Data)], to channel: String, title: String? = nil) async throws {
-        var done: [[String: String]] = []
-        for file in files {
+    /// Slack's upload flow, first half: an upload URL per file, then its bytes, read from disk
+    /// as they go. Nothing shows up in Slack until `complete`.
+    func send(_ files: [(file: URL, length: Int)]) async throws -> [[String: String]] {
+        var sent: [[String: String]] = []
+        for (file, length) in files {
+            // NFC: Mac file names keep accents decomposed, which reads oddly everywhere else.
+            let name = file.lastPathComponent.precomposedStringWithCanonicalMapping
             let slot: UploadSlot = try await call("files.getUploadURLExternal",
-                                                  ["filename": file.name, "length": String(file.data.count)])
+                                                  ["filename": name, "length": String(length)])
             guard let url = URL(string: slot.upload_url), Self.isSlackHost(url) else { throw SlackError(code: "upload_failed") }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            let (_, response) = try await session.upload(for: request, from: file.data)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SlackError(code: "upload_failed") }
-            done.append(["id": slot.file_id, "title": title ?? file.name])
+            let (_, response) = try await perform(request, fromFile: file)
+            guard response.statusCode == 200 else { throw SlackError(code: "upload_failed") }
+            sent.append(["id": slot.file_id, "title": name])
         }
-        let json = String(decoding: try JSONSerialization.data(withJSONObject: done), as: UTF8.self)
+        return sent
+    }
+
+    /// Second half: shares the sent files in a conversation, together in one message.
+    func complete(_ sent: [[String: String]], in channel: String) async throws {
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: sent), as: UTF8.self)
         let _: Envelope = try await call("files.completeUploadExternal", ["files": json, "channel_id": channel])
+    }
+
+    /// One request, unless this client has been retired.
+    private func perform(_ request: URLRequest, fromFile file: URL? = nil) async throws -> (Data, HTTPURLResponse) {
+        try await withCheckedThrowingContinuation { continuation in
+            let done: @Sendable (Data?, URLResponse?, (any Error)?) -> Void = { data, response, error in
+                if error == nil, let http = response as? HTTPURLResponse {
+                    continuation.resume(returning: (data ?? Data(), http))
+                } else {
+                    continuation.resume(throwing: error ?? URLError(.badServerResponse))
+                }
+            }
+            let task: URLSessionTask? = ended.withLock { ended in
+                guard !ended else { return nil }
+                if let file { return session.uploadTask(with: request, fromFile: file, completionHandler: done) }
+                return session.dataTask(with: request, completionHandler: done)
+            }
+            guard let task else { return continuation.resume(throwing: URLError(.cancelled)) }
+            task.resume()
+        }
+    }
+
+    /// Slack's answer, or what went wrong in words. An HTML error page or an empty body becomes a
+    /// SlackError too, never "The data couldn't be read".
+    private static func decode<T: Decodable>(_ data: Data, _ response: HTTPURLResponse) throws -> T {
+        let envelope = try? JSONDecoder().decode(Envelope.self, from: data)
+        guard (200..<300).contains(response.statusCode) else {
+            throw SlackError(code: envelope?.error ?? (response.statusCode >= 500 ? "service_unavailable" : "bad_response"))
+        }
+        guard let envelope else { throw SlackError(code: "bad_response") }
+        guard envelope.ok else { throw SlackError(code: envelope.error ?? "unknown_error") }
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw SlackError(code: "bad_response")
+        }
+    }
+
+    /// Retry-After in seconds, kept to 0...30 whatever the header says.
+    private static func retryAfter(_ response: HTTPURLResponse) -> Double {
+        guard let value = response.value(forHTTPHeaderField: "Retry-After").flatMap({ Double($0) }),
+              value.isFinite else { return 3 }
+        return min(max(value, 0), 30)
     }
 
     /// File bytes only ever go to Slack over HTTPS.
@@ -164,28 +223,46 @@ final class Slack: @unchecked Sendable {
     }
 }
 
+/// URLSession follows redirects by itself. The token and the files only ever go to Slack over
+/// HTTPS, so a redirect anywhere else is refused and the request ends with the redirect as its answer.
+private final class SlackOnly: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        if let url = request.url, Slack.isSlackHost(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 // MARK: - Keychain
 
 enum Keychain {
-    static let service = "dev.dropby.slack"
+    private static let service = "dev.dropby.slack"
     private static let account = "user-token"
 
-    private static func query(_ service: String) -> [String: Any] {
+    private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
          kSecAttrAccount as String: account]
     }
 
-    static func save(_ token: String) {
-        SecItemDelete(query(service) as CFDictionary)
-        var item = query(service)
-        item[kSecValueData as String] = Data(token.utf8)
+    /// Stores the token, replacing an older one in place. False when the Keychain said no.
+    static func save(_ token: String) -> Bool {
+        // Every launch reconnects with the stored token: nothing to write then.
+        if load() == token { return true }
+        let data = Data(token.utf8)
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        var item = query
+        item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(item as CFDictionary, nil)
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
-    static func load(from service: String = service) -> String? {
-        var item = query(service)
+    static func load() -> String? {
+        var item = query
         item[kSecReturnData as String] = true
         item[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
@@ -194,8 +271,10 @@ enum Keychain {
         return String(data: data, encoding: .utf8)
     }
 
-    static func delete(from service: String = service) {
-        SecItemDelete(query(service) as CFDictionary)
+    /// False when a token is still there afterwards.
+    static func delete() -> Bool {
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 

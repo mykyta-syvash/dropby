@@ -23,9 +23,10 @@ Sending a file to a colleague in Slack usually means switching apps, finding the
 - **A drop area under the faces.** Hover the faces, or just drag a file toward them, and a Liquid Glass panel drops down with one strip per person, in menu bar order. Wherever you let go, that's who gets it. You can also drop straight onto a face in the menu bar.
 - **Any file, several at once.** Screenshots, PDFs, archives, videos. Several files dropped together arrive as one message. Files that aren't saved yet work too, like a screenshot dragged straight from the floating thumbnail.
 - **Click a face to open the chat.** Clicking a face, in the menu bar or in the panel, opens your DM with that person in Slack.
+- **Nothing gets lost.** If a send fails, the face says so and why. A screenshot that was never saved is kept in Downloads instead of vanishing.
 - **Light and dark.** The panel follows the system appearance.
 
-Folders aren't sent; zip them first. Slack's own file size limits apply.
+Folders aren't sent; zip them first. Each file can be up to 1 GB, Slack's limit, and empty files are refused with a note.
 
 ## Privacy
 
@@ -35,7 +36,7 @@ Dropby talks to Slack directly. There is no server in between, no account, no an
 |---|---|
 | **Permissions** | `users:read`, `im:read`, `im:write`, `files:write`. It can list people, find and open your DMs, and upload files. It cannot read messages. |
 | **Token** | Stored in the login Keychain (service `dev.dropby.slack`), readable only on this Mac and never synced. Never written to a file. |
-| **Network** | Only Slack: the Web API at `https://slack.com/api`, Slack's upload URLs (checked to be HTTPS on `slack.com` before any bytes are sent) and avatar images. Requests use an ephemeral session, so no cookies or responses are kept on disk. |
+| **Network** | Only Slack: the Web API at `https://slack.com/api`, Slack's upload URLs (checked to be HTTPS on `slack.com` before any bytes are sent; redirects are followed only to Slack) and avatar images. Requests use an ephemeral session, so no cookies or responses are kept on disk. |
 | **On this Mac** | The six people you picked and their photos, cached so the menu bar fills in at launch. |
 | **Sign out** | Deletes the token, your people and the cached photos. |
 
@@ -92,7 +93,7 @@ Some details:
 
 - **Menu bar placement.** The status item is a custom view that draws each face in Slack's rounded square with a presence dot cut into its corner. The panel is a non-activating `NSPanel`, so Dropby never becomes the active app while you drop files into it.
 - **Drops.** The menu bar view is an AppKit drag destination; the panel uses SwiftUI's `onDrop`. Both resolve the target from the pointer's position along the same strip layout, so a highlight always matches where the file goes. A system-wide watch on file drags opens the panel as soon as a dragged file nears the faces, before the pointer itself gets there.
-- **Uploads.** Slack's current flow: `files.getUploadURLExternal` for each file, the bytes posted to the returned URL, then one `files.completeUploadExternal` that shares them all in the DM as a single message.
+- **Uploads.** Slack's current flow: the DM is opened first, then `files.getUploadURLExternal` for each file, the bytes streamed from disk to the returned URL, and one `files.completeUploadExternal` that shares them all in the DM as a single message.
 - **Presence.** `users.getPresence` for your six people, once a minute.
 - **The dither.** The dots in the panel are drawn in a SwiftUI `Canvas` from a Bayer matrix and light up along a short trail that follows the file.
 

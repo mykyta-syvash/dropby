@@ -22,7 +22,8 @@ final class StatusController: NSObject {
             button.title = ""
             button.image = nil
             button.setAccessibilityLabel("Dropby")
-            // Clicks normally land on the faces view; this catches any that don't.
+            // The faces view takes every click. This runs when the item is pressed some other way,
+            // with VoiceOver say.
             button.target = self
             button.action = #selector(buttonClicked)
             faces.frame = button.bounds
@@ -35,6 +36,28 @@ final class StatusController: NSObject {
             .merge(with: MediaCache.shared.objectWillChange)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+            .store(in: &bag)
+        // The menu bar only draws photos already in the cache; load them, from disk or Slack,
+        // at launch and whenever the faces change.
+        store.$people
+            .map { $0.compactMap(\.avatar) }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { urls in
+                MainActor.assumeIsolated {
+                    for url in urls { Task { await MediaCache.shared.load(url) } }
+                }
+            }
+            .store(in: &bag)
+        // Names and presence for VoiceOver.
+        store.$people
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let button = self.item.button else { return }
+                    button.setAccessibilityChildren(self.faces.accessibilityFaces(in: button))
+                }
+            }
             .store(in: &bag)
         refresh()
         watchDrags()
@@ -83,7 +106,6 @@ final class StatusController: NSObject {
     func refresh() {
         let width = faces.preferredWidth
         if item.length != width { item.length = width }
-        faces.refreshToolTips()
         faces.needsDisplay = true
     }
 
@@ -125,7 +147,12 @@ final class StatusController: NSObject {
         do {
             if service.status == .enabled { try service.unregister() } else { try service.register() }
         } catch {
-            Store.shared.flash(.failed, "macOS didn't allow that. Move Dropby to Applications first.")
+            // From the menu the panel is closed, or showing a screen with no room for it: an alert is sure to be seen.
+            let alert = NSAlert()
+            alert.messageText = "Open at Login didn't change"
+            alert.informativeText = "macOS didn't allow it. Move Dropby to Applications first."
+            NSApp.activate()
+            alert.runModal()
         }
     }
 }
@@ -133,16 +160,17 @@ final class StatusController: NSObject {
 /// Draws the faces side by side with Slack presence. Hovering opens the drop area, clicking a
 /// face opens your chat with them in Slack, dropping files on a face sends them straight away.
 @MainActor
-final class FacesView: NSView, NSViewToolTipOwner {
+final class FacesView: NSView {
     private let store: Store
     var menuProvider: (() -> NSMenu?)?
+    /// One VoiceOver element per face, kept by person so they stay the same objects.
+    private var elements: [String: FaceElement] = [:]
 
     private let pad: CGFloat = 5
     private let spacing: CGFloat = 5
     private var size: CGFloat { min(20, max(16, NSStatusBar.system.thickness - 4)) }
     private var step: CGFloat { size + spacing }
     private var hoverTask: Task<Void, Never>?
-
 
     init(store: Store) {
         self.store = store
@@ -278,18 +306,25 @@ final class FacesView: NSView, NSViewToolTipOwner {
         return NSRect(x: r.midX - w / 2, y: r.midY - h / 2, width: w, height: h)
     }
 
-    // MARK: Tooltips
+    // MARK: Accessibility
 
-    /// Hovering opens the area, which shows names, so the faces carry no tooltips.
-    func refreshToolTips() {
-        removeAllToolTips()
-    }
-
-    nonisolated func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
-                          userData data: UnsafeMutableRawPointer?) -> String {
-        MainActor.assumeIsolated {
-            guard let i = index(at: point) else { return "" }
-            return "\(store.people[i].fullName)\nDrop files to send"
+    /// One VoiceOver button per face, "Mara Lenz, active", hung on the status item's button (its
+    /// subviews aren't reachable otherwise). Pressing one opens the chat, like a click, and
+    /// VO-Shift-M opens the right-click menu.
+    func accessibilityFaces(in parent: NSView) -> [Any] {
+        let people = store.people
+        elements = elements.filter { id, _ in people.contains { $0.id == id } }
+        return people.indices.map { i in
+            let p = people[i]
+            let element = elements[p.id] ?? FaceElement()
+            elements[p.id] = element
+            element.setAccessibilityRole(.button)
+            element.setAccessibilityParent(parent)
+            element.setAccessibilityFrameInParentSpace(convert(rect(i), to: parent))
+            element.setAccessibilityLabel("\(p.fullName.isEmpty ? p.name : p.fullName), \(p.active ? "active" : "away")")
+            element.press = { [weak self] in self?.store.openChat(p.id) }
+            element.menu = { [weak self] in self?.showMenu() }
+            return element
         }
     }
 
@@ -312,7 +347,8 @@ final class FacesView: NSView, NSViewToolTipOwner {
     override func mouseEntered(with event: NSEvent) {
         hoverTask?.cancel()
         hoverTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 70_000_000)
+            // Long enough that sweeping past on the way to Control Center doesn't drop the area.
+            try? await Task.sleep(for: .milliseconds(180))
             guard let self, !Task.isCancelled else { return }
             self.store.hoverOpen()
         }
@@ -328,6 +364,7 @@ final class FacesView: NSView, NSViewToolTipOwner {
 
     private func showMenu() {
         guard let menu = menuProvider?() else { return }
+        hoverTask?.cancel()
         store.hide()
         // this view isn't flipped: y counts up from the bottom, so the menu goes just below the bar.
         // (bounds.height + 6 put it above the screen, invisible, and its event loop swallowed hover.)
@@ -340,8 +377,8 @@ final class FacesView: NSView, NSViewToolTipOwner {
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dragUpdate(sender) }
 
     private func dragUpdate(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard store.screen == .area, store.slack != nil,
-              let i = nearest(convert(sender.draggingLocation, from: nil)) else { return [] }
+        // Same rule as the area: see Store.canDrop.
+        guard store.canDrop, let i = nearest(convert(sender.draggingLocation, from: nil)) else { return [] }
         store.dragOverFaces(store.people[i].id)
         return .copy
     }
@@ -350,22 +387,45 @@ final class FacesView: NSView, NSViewToolTipOwner {
         store.dragLeftFaces()
     }
 
+    /// After a drop AppKit sends no draggingExited, so the drag state is reset here too.
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        store.dragLeftFaces()
+    }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard let i = nearest(convert(sender.draggingLocation, from: nil)) else { return false }
         let id = store.people[i].id
         let (urls, promises) = Inbox.read(sender)
         guard !urls.isEmpty || !promises.isEmpty else { return false }
+        store.dropped(on: id)
         if promises.isEmpty {
-            store.drop(urls, on: id)
+            store.upload(urls, to: id)
         } else {
             // a fresh screenshot and the like: the source app writes the file first
             let store = store
             Task { @MainActor in
-                var files = urls
-                for promise in promises { files += await Inbox.receive(promise) }
-                store.drop(files, on: id)
+                let files = urls + (await Inbox.receive(promises))
+                store.upload(files, to: id)
             }
         }
+        return true
+    }
+}
+
+/// A face in the menu bar, as VoiceOver sees it. Accessibility calls arrive on the main thread.
+private final class FaceElement: NSAccessibilityElement {
+    var press: @MainActor () -> Void = {}
+    var menu: @MainActor () -> Void = {}
+
+    override func accessibilityPerformPress() -> Bool {
+        let action = press
+        MainActor.assumeIsolated { action() }
+        return true
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        let action = menu
+        MainActor.assumeIsolated { action() }
         return true
     }
 }

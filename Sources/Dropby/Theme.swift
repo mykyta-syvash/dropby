@@ -20,8 +20,12 @@ enum Theme {
     /// Slack's own presence green and badge red, so the signals read the same as in Slack.
     static let presence = Color(nsColor: NSColor(hex: 0x2BAC76))
     static let alert = Color(nsColor: NSColor(hex: 0xE01E5A))
-    static let alertNS = NSColor(hex: 0xE01E5A)
     static let presenceNS = NSColor(hex: 0x2BAC76)
+
+    /// Increase Contrast: quiet text steps up a level, field washes and lines get firmer.
+    static func ink3(_ contrast: ColorSchemeContrast) -> Color { contrast == .increased ? ink2 : ink3 }
+    static func wash(_ contrast: ColorSchemeContrast) -> Color { contrast == .increased ? Color.primary.opacity(0.12) : wash }
+    static func line(_ contrast: ColorSchemeContrast) -> Color { contrast == .increased ? Color.primary.opacity(0.35) : line }
 
     static let panelRadius: CGFloat = 30
 

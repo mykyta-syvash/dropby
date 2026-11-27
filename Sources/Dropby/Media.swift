@@ -9,6 +9,8 @@ final class MediaCache: ObservableObject {
     @Published private(set) var images: [URL: NSImage] = [:]
     private var inflight: Set<URL> = []
     private let folder: URL
+    /// Bumped by clear(), so a load that finishes after sign out doesn't bring an old face back.
+    private var generation = 0
 
     private init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -21,7 +23,9 @@ final class MediaCache: ObservableObject {
 
     /// Sign out wipes the faces too.
     func clear() {
+        generation += 1
         images = [:]
+        inflight = []
         try? FileManager.default.removeItem(at: folder)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
@@ -33,15 +37,17 @@ final class MediaCache: ObservableObject {
 
     func load(_ url: URL?) async {
         guard let url, images[url] == nil, !inflight.contains(url), url.scheme == "https" else { return }
+        let generation = self.generation
         inflight.insert(url)
-        defer { inflight.remove(url) }
+        defer { if generation == self.generation { inflight.remove(url) } }
 
         let file = folder.appendingPathComponent(Self.key(url))
         if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
             images[url] = image
             return
         }
-        guard let data = try? await Self.session.data(from: url).0, let image = NSImage(data: data) else { return }
+        guard let data = try? await Self.session.data(from: url).0, let image = NSImage(data: data),
+              generation == self.generation else { return }
         try? data.write(to: file)
         images[url] = image
     }

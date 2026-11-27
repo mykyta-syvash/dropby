@@ -3,8 +3,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/build.sh
-APP="$PWD/build/Dropby.app"
-# quit the running copy built here (not one installed elsewhere) and wait until it's gone
-pkill -f "$APP/Contents/MacOS/Dropby" 2>/dev/null || true
-while pgrep -f "$APP/Contents/MacOS/Dropby" >/dev/null; do sleep 0.1; done
-open "$APP"
+
+# Quit only this build, by its path: a copy in /Applications keeps running.
+BIN="$PWD/build/Dropby.app/Contents/MacOS/Dropby"
+pkill -f "^$BIN" 2>/dev/null || true
+# Wait for it to be gone, or the new one opens next to it (or not at all).
+for _ in $(seq 50); do
+  pgrep -f "^$BIN" >/dev/null || break
+  sleep 0.1
+done
+if pgrep -f "^$BIN" >/dev/null; then pkill -9 -f "^$BIN" || true; fi
+
+open build/Dropby.app

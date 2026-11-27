@@ -17,30 +17,39 @@ final class DropbyPanel: NSPanel {
         isMovable = false
         isReleasedWhenClosed = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        // A click on the glass leaves the keyboard with the app you're in; only a text field takes it.
+        becomesKeyOnlyIfNeeded = true
     }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     /// A menu bar app has no Edit menu, which is where ⌘V and friends normally come from.
-    /// Route them to the focused field directly. Match the physical key too, so they work
-    /// in any layout: with Russian on, ⌘V arrives as ⌘м.
+    /// Route them to the focused field directly.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Only the modifiers that matter: Caps Lock (or Fn) mustn't stop ⌘V.
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if event.type == .keyDown, flags == .command || flags == [.command, .shift] {
-            let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            let action: Selector? = switch (key, event.keyCode) {
-            case ("v", _), (_, 9): #selector(NSText.paste(_:))
-            case ("c", _), (_, 8): #selector(NSText.copy(_:))
-            case ("x", _), (_, 7): #selector(NSText.cut(_:))
-            case ("a", _), (_, 0): #selector(NSText.selectAll(_:))
-            case ("z", _), (_, 6): flags.contains(.shift) ? Selector(("redo:")) : Selector(("undo:"))
+            let typed = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            // The physical key stands in only when the layout doesn't type Latin letters: with
+            // Russian on, ⌘V arrives as ⌘м. Otherwise the letter counts, or AZERTY's ⌘W, QWERTZ's ⌘Y
+            // and Dvorak's ⌘K would be taken for ⌘Z and ⌘V.
+            let key = typed.allSatisfy(\.isASCII) ? typed : Self.qwerty[event.keyCode] ?? ""
+            let action: Selector? = switch key {
+            case "v": #selector(NSText.paste(_:))
+            case "c": #selector(NSText.copy(_:))
+            case "x": #selector(NSText.cut(_:))
+            case "a": #selector(NSText.selectAll(_:))
+            case "z": flags.contains(.shift) ? Selector(("redo:")) : Selector(("undo:"))
             default: nil
             }
             if let action, NSApp.sendAction(action, to: nil, from: self) { return true }
         }
         return super.performKeyEquivalent(with: event)
     }
+
+    /// Where V, C, X, A and Z sit on a US keyboard.
+    private static let qwerty: [UInt16: String] = [9: "v", 8: "c", 7: "x", 0: "a", 6: "z"]
 }
 
 /// Shows the panel right under the status item, follows `Store.visible`,
@@ -80,13 +89,36 @@ final class PanelController {
                 }
             }
             .store(in: &bag)
+
+        // The area never types. When it takes over from a setup screen, hand the keyboard back to
+        // the app you were in: ordering out and back in is what makes AppKit let go of it.
+        store.$screen
+            .removeDuplicates()
+            .sink { [weak self] screen in
+                MainActor.assumeIsolated {
+                    guard let self, screen == .area, self.panel.isKeyWindow else { return }
+                    self.panel.orderOut(nil)
+                    self.panel.orderFrontRegardless()
+                }
+            }
+            .store(in: &bag)
+    }
+
+    /// Only setup screens opened on purpose take the keyboard. Not a drag, a hover, or launch.
+    private var takesKeyboard: Bool {
+        store.wantsKeyboard && store.screen != .area && !store.transient
     }
 
     private func open() {
+        // With the item hidden (a full menu bar, or not allowed in it) there's nothing to drop
+        // from. Don't show up in the corner of the screen instead.
+        guard status?.anchor != nil else {
+            Task { store.hide() }
+            return
+        }
         position()
         panel.orderFrontRegardless()
-        // Only the setup screens need typing. A drag shouldn't steal the keyboard.
-        if store.screen != .area && !store.transient { panel.makeKey() }
+        if takesKeyboard { panel.makeKey() }
         installMonitors()
         startWatcher()
     }
@@ -110,7 +142,7 @@ final class PanelController {
         x = min(max(x, screen.frame.minX + 8), screen.frame.maxX - size.width - 8)
         let y = anchor.minY - 6 - size.height
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
-        if store.screen != .area, !store.transient, panel.isVisible { panel.makeKey() }
+        if takesKeyboard, panel.isVisible { panel.makeKey() }
     }
 
     /// The area stays while the pointer is on the faces, the panel, or the gap between them,
@@ -126,7 +158,7 @@ final class PanelController {
     }
 
     private func checkHover() {
-        guard store.visible, store.screen == .area, !store.isDropping, store.notice?.kind != .sending,
+        guard store.visible, store.screen == .area, !store.isDropping, !store.holdsOpen,
               let anchor = status?.anchor else {
             outside = 0
             return
@@ -147,7 +179,7 @@ final class PanelController {
         if let global = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { _ in
             MainActor.assumeIsolated {
                 let store = Store.shared
-                guard store.visible, !store.isDropping, store.notice?.kind != .sending else { return }
+                guard store.visible, !store.isDropping, !store.uploading, store.notice?.kind != .sending else { return }
                 store.hide()
             }
         }) {

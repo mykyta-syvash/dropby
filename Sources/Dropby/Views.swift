@@ -6,10 +6,13 @@ import UniformTypeIdentifiers
 
 struct PanelRoot: View {
     @EnvironmentObject var store: Store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let size = store.panelSize
         let shape = RoundedRectangle(cornerRadius: Theme.panelRadius, style: .continuous)
+        // Reduce Motion: the panel only fades, it doesn't drop or grow.
+        let still = store.visible || reduceMotion
         ZStack {
             PanelBackground(shape: shape, dense: store.screen != .area)
             content
@@ -19,12 +22,14 @@ struct PanelRoot: View {
         .clipShape(shape)
         .onDrop(of: [.fileURL, .data], delegate: PanelDrop(store: store, size: size))
         .animation(.easeOut(duration: 0.2), value: store.screen)
-        .scaleEffect(store.visible ? 1 : 0.92, anchor: .top)
-        .offset(y: store.visible ? 0 : -10)
+        .scaleEffect(still ? 1 : 0.92, anchor: .top)
+        .offset(y: still ? 0 : -10)
         .opacity(store.visible ? 1 : 0)
-        .animation(store.visible ? .spring(response: 0.34, dampingFraction: 0.8) : .easeIn(duration: 0.16),
+        .animation(reduceMotion ? .easeOut(duration: 0.16)
+                   : store.visible ? .spring(response: 0.34, dampingFraction: 0.8) : .easeIn(duration: 0.16),
                    value: store.visible)
         .foregroundStyle(Theme.ink)
+        .environment(\.panelVisible, store.visible)
     }
 
     @ViewBuilder private var content: some View {
@@ -41,18 +46,30 @@ struct PanelRoot: View {
     }
 }
 
+/// Whether the panel is up. The dot field stops drawing while it isn't.
+private struct PanelVisibleKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var panelVisible: Bool {
+        get { self[PanelVisibleKey.self] }
+        set { self[PanelVisibleKey.self] = newValue }
+    }
+}
+
 /// Files dragged into the panel go to whoever's strip the pointer is in.
 struct PanelDrop: DropDelegate {
     let store: Store
     let size: CGSize
 
+    /// Same rule as the faces in the menu bar: see Store.canDrop.
     func validateDrop(info: DropInfo) -> Bool {
-        store.screen == .area && !store.people.isEmpty
-            && info.hasItemsConforming(to: [.fileURL, .data])
+        store.canDrop && info.hasItemsConforming(to: [.fileURL, .data])
     }
 
     func dropEntered(info: DropInfo) {
-        store.panelTargeted = true
+        if !store.panelTargeted { store.panelTargeted = true }
         track(info)
     }
 
@@ -62,26 +79,28 @@ struct PanelDrop: DropDelegate {
     }
 
     func dropExited(info: DropInfo) {
-        store.panelTargeted = false
-        store.dropPoint = nil
+        if store.panelTargeted { store.panelTargeted = false }
+        if store.dropPoint != nil { store.dropPoint = nil }
     }
 
     func performDrop(info: DropInfo) -> Bool {
         guard let i = Area.zone(at: info.location, count: store.people.count, size: size) else { return false }
         let id = store.people[i].id
         let providers = info.itemProviders(for: [.fileURL, .data])
+        store.dropped(on: id)
         Task { @MainActor in
             var urls: [URL] = []
             for provider in providers {
                 if let url = await provider.droppedFile() { urls.append(url) }
             }
-            store.drop(urls, on: id)
+            store.upload(urls, to: id)
         }
         return true
     }
 
+    /// Called on every move: only publish what changed.
     private func track(_ info: DropInfo) {
-        store.dropPoint = info.location
+        if store.dropPoint != info.location { store.dropPoint = info.location }
         if let i = Area.zone(at: info.location, count: store.people.count, size: size) {
             let id = store.people[i].id
             if store.dropTargetID != id { store.dropTargetID = id }
@@ -132,7 +151,7 @@ enum Area {
         CGPoint(x: groupX(count, size) + CGFloat(count) * zoneWidth + tileWidth / 2, y: faceTop + faceBlock / 2)
     }
 
-    static func faceCenter(_ zone: CGRect, _ size: CGSize) -> CGPoint {
+    static func faceCenter(_ zone: CGRect) -> CGPoint {
         CGPoint(x: zone.midX, y: faceTop + faceSize / 2)
     }
 
@@ -160,9 +179,9 @@ struct AreaView: View {
         // The dots chase the file while dragging, the pointer while hovering,
         // and settle on whoever just got something.
         let target = store.dropPoint
-            ?? (store.isDropping ? activeIndex.map { Area.faceCenter(zones[$0], size) } : nil)
+            ?? (store.isDropping ? activeIndex.map { Area.faceCenter(zones[$0]) } : nil)
             ?? hover
-            ?? activeIndex.map { Area.faceCenter(zones[$0], size) }
+            ?? activeIndex.map { Area.faceCenter(zones[$0]) }
         let tile = Area.tileCenter(people.count, size)
 
         ZStack(alignment: .topLeading) {
@@ -178,11 +197,12 @@ struct AreaView: View {
                 .position(tile)
                 .opacity(store.isDropping || store.notice != nil ? 0.3 : 1)
 
+            // Clear of the gear while it shows; the full width, and two lines, for a notice.
             footer
-                .frame(width: size.width - 32, height: 34)
+                .frame(width: size.width - (showsGear ? 96 : 32), height: 44)
                 .position(x: size.width / 2, y: size.height - 26)
 
-            if !store.isDropping {
+            if showsGear {
                 GearButton()
                     .position(x: size.width - 28, y: size.height - 26)
                     .transition(.opacity)
@@ -198,17 +218,23 @@ struct AreaView: View {
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.78), value: activeID)
         .animation(.easeOut(duration: 0.16), value: store.isDropping)
+        .animation(.easeOut(duration: 0.16), value: store.notice == nil)
     }
+
+    private var showsGear: Bool { !store.isDropping && store.notice == nil }
 
     @ViewBuilder private var footer: some View {
         if let notice = store.notice, notice.kind == .failed {
-            HintPill(text: notice.text, tint: Theme.alert)
+            // What happened, then why.
+            HintPill(text: [notice.text, notice.detail].compactMap { $0 }.joined(separator: "\n"),
+                     tint: Theme.alert, lines: 2)
         } else if store.people.isEmpty {
             HintPill(text: "Add people with +")
         } else if !store.isDropping && store.notice == nil {
             HintPill(text: store.people.count == 1 ? "Drop files for \(store.people[0].name)" : "Drop files below a face")
         }
     }
+
 }
 
 struct GearButton: View {
@@ -233,17 +259,22 @@ struct GearButton: View {
 struct HintPill: View {
     let text: String
     var tint: Color = Theme.ink2
+    /// Hints take one line, cut in the middle. Notices get two, so the reason fits.
+    var lines = 1
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Text(text)
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(tint)
-            .lineLimit(1)
-            .truncationMode(.middle)
+            .lineLimit(lines)
+            .truncationMode(lines == 1 ? .middle : .tail)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 13)
             .padding(.vertical, 6)
             .glassEffect(.regular, in: Capsule())
-            .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            .transition(reduceMotion ? AnyTransition.opacity : .opacity.combined(with: .scale(scale: 0.95)))
     }
 }
 
@@ -251,14 +282,15 @@ struct HintPill: View {
 struct EditTile: View {
     @EnvironmentObject var store: Store
     @State private var hover = false
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Button { store.openPicker() } label: {
             VStack(spacing: 12) {
                 RoundedRectangle(cornerRadius: Theme.avatarRadius(Area.faceSize), style: .continuous)
-                    .strokeBorder(hover ? Theme.ink2 : Theme.ink3, style: StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+                    .strokeBorder(hover ? Theme.ink2 : Theme.ink3(contrast), style: StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                     .background(RoundedRectangle(cornerRadius: Theme.avatarRadius(Area.faceSize), style: .continuous)
-                        .fill(hover ? Theme.card : Theme.wash))
+                        .fill(hover ? Theme.card : Theme.wash(contrast)))
                     .overlay(Image(systemName: "plus").font(.system(size: 16, weight: .medium)))
                     .frame(width: Area.faceSize, height: Area.faceSize)
                 Text("Edit")
@@ -283,6 +315,7 @@ struct ZoneFace: View {
     let active: Bool
     @EnvironmentObject var store: Store
     @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var dimmed: Bool { (store.isDropping || store.notice?.personID != nil) && !active }
 
@@ -298,7 +331,7 @@ struct ZoneFace: View {
                 .overlay(alignment: .bottomTrailing) {
                     PresenceDot(active: person.active).offset(x: 4, y: 4)
                 }
-                .scaleEffect(active ? 1.1 : hover && !store.isDropping ? 1.05 : 1)
+                .scaleEffect(reduceMotion ? 1 : active ? 1.1 : hover && !store.isDropping ? 1.05 : 1)
                 .animation(.spring(response: 0.25, dampingFraction: 0.75), value: hover)
                 .contentShape(RoundedRectangle(cornerRadius: Theme.avatarRadius(Area.faceSize), style: .continuous))
                 .onHover { hover = $0 }
@@ -309,9 +342,11 @@ struct ZoneFace: View {
         }
         .opacity(dimmed ? 0.4 : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(person.fullName)
+        // An explicit label replaces what the presence dot says, so it carries the presence too.
+        .accessibilityLabel("\(person.fullName), \(person.active ? "active" : "away")")
         .accessibilityHint("Drop files here to send them. Click to open your chat in Slack.")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction { store.openChat(person.id) }
     }
 
     @ViewBuilder private var label: some View {
@@ -340,17 +375,21 @@ struct ZoneFace: View {
 
 struct GlassPill: ViewModifier {
     var tint: Color?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
             .font(.system(size: 12.5, weight: .semibold))
             .foregroundStyle(tint ?? Theme.ink)
             .lineLimit(1)
-            .fixedSize()
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .glassEffect(.regular, in: Capsule())
-            .transition(.scale(scale: 0.85).combined(with: .opacity))
+            // A little wider than the strip is fine, the neighbours are dimmed. A long name is cut.
+            .frame(maxWidth: Area.zoneWidth + 24)
+            .transition(reduceMotion ? AnyTransition.opacity : .scale(scale: 0.85).combined(with: .opacity))
     }
 }
 
@@ -362,8 +401,6 @@ final class Chaser {
     private var trail: [(point: CGPoint, time: TimeInterval)] = []
     private var last: TimeInterval = 0
     static let life: TimeInterval = 0.5
-
-    var idle: Bool { head == nil && trail.isEmpty }
 
     func advance(toward target: CGPoint?, now: TimeInterval) -> [Mark] {
         let dt = last == 0 ? 1.0 / 60 : min(0.05, max(0, now - last))
@@ -397,23 +434,34 @@ struct AreaDots: View {
     var spacing: CGFloat = 5
 
     @State private var chaser = Chaser()
-    @State private var settling = false
+    /// Frames run only while something moves. About a second after the target last changed the
+    /// head has caught up and the trail has faded, so the field holds still until the next change.
+    @State private var awake = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.panelVisible) private var visible
+
+    private struct Wake: Equatable {
+        let target: CGPoint?
+        let visible: Bool
+    }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: target == nil && !settling)) { timeline in
-            let marks = chaser.advance(toward: target, now: timeline.date.timeIntervalSinceReferenceDate)
+        TimelineView(.animation(minimumInterval: nil, paused: !awake || !visible || reduceMotion)) { timeline in
+            // Reduce Motion: the dots light up where the target is, with no chase and no trail.
+            let marks = reduceMotion ? target.map { [Chaser.Mark(point: $0, weight: 1)] } ?? []
+                : chaser.advance(toward: target, now: timeline.date.timeIntervalSinceReferenceDate)
             Canvas { context, size in
                 draw(context, size, marks)
             }
         }
-        .onChange(of: target == nil) { _, gone in
-            guard gone else { return }
-            settling = true
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64((Chaser.life + 0.1) * 1_000_000_000))
-                settling = false
-            }
+        // A new target restarts this, cancelling the last one, so a quick out-in-out can't leave
+        // the field frozen mid-trail.
+        .task(id: Wake(target: target, visible: visible)) {
+            awake = true
+            try? await Task.sleep(for: .seconds(Chaser.life + 0.7))
+            if !Task.isCancelled { awake = false }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -458,9 +506,11 @@ struct AreaDots: View {
             }
         }
         let dark = scheme == .dark
-        context.fill(base, with: .color(.primary.opacity(dark ? 0.16 : 0.14)))
-        context.fill(mid, with: .color(.primary.opacity(dark ? 0.28 : 0.24)))
-        context.fill(bright, with: .color(.primary.opacity(dark ? 0.8 : 0.65)))
+        // Increase Contrast: a firmer grid.
+        let boost = contrast == .increased ? 1.6 : 1
+        context.fill(base, with: .color(.primary.opacity((dark ? 0.16 : 0.14) * boost)))
+        context.fill(mid, with: .color(.primary.opacity((dark ? 0.28 : 0.24) * boost)))
+        context.fill(bright, with: .color(.primary.opacity(min(1, (dark ? 0.8 : 0.65) * boost))))
     }
 }
 
@@ -504,6 +554,7 @@ struct LoadingDots: View {
 
 struct PillButton: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -513,7 +564,7 @@ struct PillButton: ButtonStyle {
             .padding(.vertical, 6)
             .background(Capsule().fill(Theme.ink))
             .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.35)
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
     }
 }
 
@@ -534,9 +585,12 @@ struct GhostButton: ButtonStyle {
 /// in menu bar order.
 struct PickerView: View {
     @EnvironmentObject var store: Store
-    @State private var query = ""
     @State private var hover: CGPoint?
     @FocusState private var searching: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    /// Kept in the store, so Esc can clear it before it closes the picker.
+    private var query: String { store.pickerQuery }
 
     private var results: [SlackUser] {
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -557,7 +611,7 @@ struct PickerView: View {
         } else if !query.isEmpty && !store.directory.isEmpty {
             Text("No one called “\(query)”")
                 .font(.system(size: 12))
-                .foregroundStyle(Theme.ink3)
+                .foregroundStyle(Theme.ink3(contrast))
         } else {
             let problem = store.directoryError ?? (store.offline ? "Can't reach Slack right now. Check the connection." : nil)
             VStack(spacing: 8) {
@@ -591,7 +645,7 @@ struct PickerView: View {
                     Text("Your people").font(.system(size: 15, weight: .semibold))
                     Text("Up to \(Store.maxPeople), in menu bar order")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.ink3)
+                        .foregroundStyle(Theme.ink3(contrast))
                     Spacer()
                     GearButton()
                     Button("Done") { store.finishPicker() }
@@ -603,18 +657,25 @@ struct PickerView: View {
                 .padding(.top, 18)
 
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink3)
-                    TextField("Search", text: $query)
+                    Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink3(contrast))
+                    TextField("Search", text: $store.pickerQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
                         .focused($searching)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Theme.wash, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.line))
+                .background(Theme.wash(contrast), in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.line(contrast)))
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
+
+                if store.directoryPartial {
+                    Text("Only part of your workspace loaded.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.ink2)
+                        .padding(.top, 8)
+                }
 
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 78, maximum: 92), spacing: 4)], spacing: 16) {
@@ -654,6 +715,7 @@ struct PickerFace: View {
     let user: SlackUser
     @EnvironmentObject var store: Store
     @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let order = store.pinOrder(user.id)
@@ -677,10 +739,10 @@ struct PickerFace: View {
                                 .background(Circle().fill(Theme.ink))
                                 .background(Circle().fill(Theme.cutout).padding(-2))
                                 .offset(x: 7, y: -7)
-                                .transition(.scale.combined(with: .opacity))
+                                .transition(reduceMotion ? AnyTransition.opacity : .scale.combined(with: .opacity))
                         }
                     }
-                    .scaleEffect(hover && !full ? 1.05 : 1)
+                    .scaleEffect(hover && !full && !reduceMotion ? 1.05 : 1)
                 Text(user.displayName)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(order != nil ? Theme.ink : Theme.ink2)
@@ -710,6 +772,7 @@ struct SettingsView: View {
     @State private var confirming = false
     @State private var atLogin = SMAppService.mainApp.status == .enabled
     @State private var hover: CGPoint?
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let size = store.panelSize
@@ -746,15 +809,16 @@ struct SettingsView: View {
                 VStack(spacing: 0) {
                     HStack {
                         Text("Open at login").font(.system(size: 13))
+                            .accessibilityHidden(true)   // the switch says it
                         Spacer()
-                        Toggle("", isOn: $atLogin)
+                        Toggle("Open at login", isOn: $atLogin)
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .labelsHidden()
                             .onChange(of: atLogin) { _, on in setLogin(on) }
                     }
                     .padding(.vertical, 10)
-                    Rectangle().fill(Theme.line).frame(height: 1)
+                    Rectangle().fill(Theme.line(contrast)).frame(height: 1)
                     HStack {
                         Text("Token").font(.system(size: 13))
                         Spacer()
@@ -768,6 +832,14 @@ struct SettingsView: View {
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                 Spacer(minLength: 0)
+
+                if let notice = store.notice, notice.kind == .failed {
+                    Text(notice.text)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.alert)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .transition(.opacity)
+                }
 
                 HStack {
                     Button {
@@ -798,6 +870,7 @@ struct SettingsView: View {
                 }
             }
             .padding(18)
+            .animation(.easeOut(duration: 0.16), value: store.notice)
         }
         .frame(width: size.width, height: size.height)
         .onContinuousHover { phase in
@@ -827,6 +900,7 @@ struct OnboardingView: View {
     @State private var token = ""
     @State private var opened = false
     @State private var hover: CGPoint?
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         ZStack {
@@ -871,12 +945,13 @@ struct OnboardingView: View {
 
             HStack(spacing: 8) {
                 SecureField("xoxp-…", text: $token)
+                    .accessibilityLabel("Slack user token")
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5, design: .monospaced))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.line))
+                    .background(Theme.wash(contrast), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.line(contrast)))
                     .onSubmit(connect)
                 if token.isEmpty {
                     Button("Paste") {

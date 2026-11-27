@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: PanelController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Inbox.reset()
         let store = Store.shared
         store.start()
         let status = StatusController(store: store)
@@ -16,7 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if store.screen == .onboarding || store.screen == .picker {
             Task {
                 try? await Task.sleep(nanoseconds: 450_000_000)
-                store.show()
+                // The picker is shown but doesn't take the keyboard: at login you're typing elsewhere.
+                store.show(focus: store.screen != .picker)
             }
         }
     }
